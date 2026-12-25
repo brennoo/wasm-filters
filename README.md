@@ -3,34 +3,42 @@
 
 Envoy wasm filter that can export http traffic from envoy proxy to any desired backend for analysis.
 
-The exports are a POST request to /publish path, in the format:
-```sh
+The exports are a `POST` request to `/api/telemetry` (`Content-Type: application/json`), in the format:
+```go
 type (
-	SCNTelemetry struct {
-		RequestID          string       `json:"request_id"`
-		Scheme             string       `json:"scheme"`
-		DestinationAddress string       `json:"destination_address"`
-                SourceAddress      string       'json:"source_address"'
-		SCNTRequest        SCNTRequest  `json:"scnt_request"`
-		SCNTResponse       SCNTResponse `json:"scnt_response"`
+	Telemetry struct {
+		DestinationAddress   string    `json:"destinationAddress,omitempty"`
+		DestinationNamespace string    `json:"destinationNamespace,omitempty"`
+		Request              *Request  `json:"request,omitempty"`
+		RequestID            string    `json:"requestID,omitempty"`
+		Response             *Response `json:"response,omitempty"`
+		Scheme               string    `json:"scheme,omitempty"`
+		SourceAddress        string    `json:"sourceAddress,omitempty"`
 	}
 
-	SCNTRequest struct {
-		Method string `json:"method"`
-		Path   string `json:"path"`
-		Host   string `json:"host"`
-		SCNTCommon
+	Request struct {
+		Common *Common `json:"common,omitempty"`
+		Host   string  `json:"host,omitempty"`
+		Method string  `json:"method,omitempty"`
+		Path   string  `json:"path,omitempty"`
 	}
 
-	SCNTResponse struct {
-		StatusCode string `json:"status_code"`
-		SCNTCommon
+	Response struct {
+		Common     *Common `json:"common,omitempty"`
+		StatusCode string  `json:"statusCode,omitempty"`
 	}
-	SCNTCommon struct {
-		Version       string      `json:"version"`
-		Headers       [][2]string `json:"headers"`
-		Body          []byte      `json:"body"`
-		TruncatedBody bool        `json:"truncated_body"`
+
+	Common struct {
+		TruncatedBody bool      `json:"TruncatedBody,omitempty"`
+		Body          string    `json:"body,omitempty"` // base64-encoded
+		Headers       []*Header `json:"headers"`
+		Version       string    `json:"version,omitempty"`
+		Time          int64     `json:"time,omitempty"` // Unix timestamp in milliseconds
+	}
+
+	Header struct {
+		Key   string `json:"key,omitempty"`
+		Value string `json:"value,omitempty"`
 	}
 )
 ```
@@ -46,6 +54,24 @@ In order to set the backend address (where the traces will be sent to) you need 
 ### Deploy the filter
 
 > **Note:** The Go 1.24 `.wasm` binary (~2.9 MB) exceeds Kubernetes' 1 MiB ConfigMap limit, so `deploy.sh` (which uses `kubectl create configmap`) cannot load it directly into a ConfigMap. Distribute the binary via an Istio `WasmPlugin` (OCI image or HTTP URL) or a volume/initContainer instead.
+
+#### Quickstart with Istio `WasmPlugin` (OCI)
+
+```yaml
+apiVersion: extensions.istio.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: trace-filter
+  namespace: default
+spec:
+  url: oci://ghcr.io/brennoo/wasm-filters:latest
+  phase: STATS
+  pluginConfig:
+    service_mesh: istio
+    trace_sampling_enabled: "false"
+```
+
+The `trace_analyzer` cluster (and `trace-sampling-manager` if `trace_sampling_enabled` is `"true"`) still needs to be configured, e.g. via an `EnvoyFilter` or `ServiceEntry`. If the GHCR package is private, also set `imagePullSecret`.
 
 ```sh
 ./deploy.sh <list of namespaces seperated by space>

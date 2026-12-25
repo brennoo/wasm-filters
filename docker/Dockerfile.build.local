@@ -1,4 +1,4 @@
-FROM golang:1.24.13 AS build
+FROM --platform=$BUILDPLATFORM golang:1.24.13 AS build
 
 RUN groupadd -r ubuntu && useradd -m -r -u 1000 -g ubuntu ubuntu && usermod -aG sudo ubuntu
 
@@ -16,3 +16,7 @@ RUN env GOOS=wasip1 GOARCH=wasm go build -trimpath -buildvcs=false -buildmode=c-
 FROM scratch AS bin
 
 COPY --from=build /src/http-trace-filter.wasm /
+
+FROM scratch AS oci
+
+COPY --from=build /src/http-trace-filter.wasm /plugin.wasm
