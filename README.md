@@ -45,6 +45,8 @@ In order to set the backend address (where the traces will be sent to) you need 
 
 ### Deploy the filter
 
+> **Note:** The Go 1.24 `.wasm` binary (~2.9 MB) exceeds Kubernetes' 1 MiB ConfigMap limit, so `deploy.sh` (which uses `kubectl create configmap`) cannot load it directly into a ConfigMap. Distribute the binary via an Istio `WasmPlugin` (OCI image or HTTP URL) or a volume/initContainer instead.
+
 ```sh
 ./deploy.sh <list of namespaces seperated by space>
 ```
