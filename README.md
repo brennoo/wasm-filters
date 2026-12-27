@@ -1,14 +1,15 @@
 # Trace Exporter
-## _APIClarity Envoy wasm filter_
+## _Envoy WASM HTTP telemetry filter_
 
-Envoy wasm filter that can export http traffic from envoy proxy to any desired backend for analysis.
+Envoy WASM filter that exports HTTP traffic (metadata, headers, and base64-encoded bodies) from an Envoy proxy to any backend for analysis.
 
-The exports are a `POST` request to `/api/telemetry` (`Content-Type: application/json`), in the format:
+By default, exports are sent as a `POST` request to `/api/telemetry` (`Content-Type: application/json`), in the format:
 ```go
 type (
 	Telemetry struct {
 		DestinationAddress   string    `json:"destinationAddress,omitempty"`
 		DestinationNamespace string    `json:"destinationNamespace,omitempty"`
+		DestinationWorkload  string    `json:"destinationWorkload,omitempty"`
 		Request              *Request  `json:"request,omitempty"`
 		RequestID            string    `json:"requestID,omitempty"`
 		Response             *Response `json:"response,omitempty"`
@@ -29,11 +30,11 @@ type (
 	}
 
 	Common struct {
-		TruncatedBody bool      `json:"TruncatedBody,omitempty"`
+		TruncatedBody bool      `json:"TruncatedBody"`
 		Body          string    `json:"body,omitempty"` // base64-encoded
 		Headers       []*Header `json:"headers"`
 		Version       string    `json:"version,omitempty"`
-		Time          int64     `json:"time,omitempty"` // Unix timestamp in milliseconds
+		Time          int64     `json:"time,omitzero"` // Unix timestamp in milliseconds
 	}
 
 	Header struct {
@@ -42,20 +43,12 @@ type (
 	}
 )
 ```
-## Configure
 
-In order to set the backend address (where the traces will be sent to) you need to define the following environment variables:
-```sh
-    WASM_FILTER_TRACE_BACKEND_ADDRESS
-    WASM_FILTER_TRACE_BACKEND_PORT
+## Deploy & Configure
 
-```
+Deploy using an Istio `WasmPlugin` pointing at the public GHCR OCI image (`oci://ghcr.io/brennoo/wasm-filters:latest`).
 
-### Deploy the filter
-
-> **Note:** The Go 1.24 `.wasm` binary (~2.9 MB) exceeds Kubernetes' 1 MiB ConfigMap limit, so `deploy.sh` (which uses `kubectl create configmap`) cannot load it directly into a ConfigMap. Distribute the binary via an Istio `WasmPlugin` (OCI image or HTTP URL) or a volume/initContainer instead.
-
-#### Quickstart with Istio `WasmPlugin` (OCI)
+All `pluginConfig` fields are optional. Setting `server_address` to an Istio outbound cluster lets the filter send telemetry directly to a Kubernetes `Service` with no `EnvoyFilter` required.
 
 ```yaml
 apiVersion: extensions.istio.io/v1alpha1
@@ -67,54 +60,63 @@ spec:
   url: oci://ghcr.io/brennoo/wasm-filters:latest
   phase: STATS
   pluginConfig:
+    server_address: outbound|9000||apiscope.default.svc.cluster.local
+    authority: apiscope
+    path: /api/telemetry
+    trace_sampling_cluster: trace-sampling-manager
     service_mesh: istio
-    trace_sampling_enabled: "false"
+    trace_sampling_enabled: false
 ```
 
-The `trace_analyzer` cluster (and `trace-sampling-manager` if `trace_sampling_enabled` is `"true"`) still needs to be configured, e.g. via an `EnvoyFilter` or `ServiceEntry`. If the GHCR package is private, also set `imagePullSecret`.
+| Field | Default | Description |
+| --- | --- | --- |
+| `server_address` | `trace_analyzer` | Envoy cluster name receiving telemetry `POST` requests |
+| `authority` | `apiclarity` | `:authority` header for telemetry and sampling calls |
+| `path` | `/api/telemetry` | `:path` header for telemetry `POST` requests |
+| `trace_sampling_cluster` | `trace-sampling-manager` | Envoy cluster name for `GET /api/hostsToTrace` |
+| `service_mesh` | `istio` | Metadata extraction mode (`istio` or `kuma`) |
+| `trace_sampling_enabled` | `false` | Enable dynamic sampling (`bool` or `"true"`/`"false"`) |
 
-```sh
-./deploy.sh <list of namespaces seperated by space>
-```
+When using the default `server_address: trace_analyzer`, configure that cluster separately (e.g. via `EnvoyFilter` or `ServiceEntry`).
 
-This will deploy the filter to all the deployments in the provided namespaces.
-
-This will also create a configmap containing the wasm filter in each namespace, called wasm-filter.  
-If you would like to change the name of the configmap, you can set the environment variable WASM_FILTER_CONFIG_MAP_NAME
-
-You might need to restart your pods in order for the filter to be deployed.  
-After that you are good to go! 
-
-## Build and deploy your own filter
+## Build your own filter
 
 ### Requirements
 
 - Go 1.24 or later
-- Envoy >= 1.33.0
+- Envoy >= 1.33.0 (Istio >= 1.25.0)
 
-### Building the filter
+### Build & test
 
-You can build the filter using docker
+Run unit tests:
+
+```sh
+go test ./...
+```
+
+Build using Docker:
 
 ```sh
 make docker_build
 ```
 
-If you want to build the filter without using docker, you need to have Go 1.24+ installed.
+Build locally with Go 1.24+:
 
 ```sh
 make build
 ```
 
-The wasm filter binary will be in `bin/http-trace-filter.wasm`
-
-Set the binary path via environment variable
+The WASM filter binary is written to `bin/http-trace-filter.wasm`. To update the committed release binary checked by CI:
 
 ```sh
-export WASM_FILTER_BINARY_PATH=bin/http-trace-filter.wasm
+make docker_release
 ```
 
-Then you can run the deploy script.
+To build a standalone OCI image containing `/plugin.wasm`:
+
+```sh
+docker build --file docker/Dockerfile.build.local --target oci -t <image> .
+```
 
 ## SDK Information
 
@@ -126,4 +128,3 @@ This project uses `github.com/proxy-wasm/proxy-wasm-go-sdk` which targets the st
 - **Build Mode**: `GOOS=wasip1 GOARCH=wasm -buildmode=c-shared`
 
 See https://github.com/proxy-wasm/proxy-wasm-go-sdk for more details
-

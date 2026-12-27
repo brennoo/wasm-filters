@@ -16,14 +16,15 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
 	"unsafe"
-
-	"github.com/valyala/fastjson"
 
 	"github.com/proxy-wasm/proxy-wasm-go-sdk/proxywasm"
 	"github.com/proxy-wasm/proxy-wasm-go-sdk/proxywasm/types"
@@ -33,6 +34,7 @@ import (
 type Telemetry struct {
 	DestinationAddress   string    `json:"destinationAddress,omitempty"`
 	DestinationNamespace string    `json:"destinationNamespace,omitempty"`
+	DestinationWorkload  string    `json:"destinationWorkload,omitempty"`
 	Request              *Request  `json:"request,omitempty"`
 	RequestID            string    `json:"requestID,omitempty"`
 	Response             *Response `json:"response,omitempty"`
@@ -53,11 +55,11 @@ type Response struct {
 }
 
 type Common struct {
-	TruncatedBody bool      `json:"TruncatedBody,omitempty"`
+	TruncatedBody bool      `json:"TruncatedBody"`
 	Body          string    `json:"body,omitempty"`
 	Headers       []*Header `json:"headers"`
 	Version       string    `json:"version,omitempty"`
-	Time          int64     `json:"time,omitempty"`
+	Time          int64     `json:"time,omitzero"`
 }
 
 type Header struct {
@@ -68,10 +70,14 @@ type Header struct {
 var nativeEndian binary.ByteOrder
 
 const (
-	tickMilliseconds           uint32 = 60000 // 1 Minute
-	statusCodePseudoHeaderName        = ":status"
-	contentTypeHeaderName             = "content-type"
-	defaultServiceMesh                = "istio"
+	tickMilliseconds            uint32 = 60000 // 1 Minute
+	statusCodePseudoHeaderName         = ":status"
+	contentTypeHeaderName              = "content-type"
+	defaultServiceMesh                 = "istio"
+	defaultServerAddress               = "trace_analyzer"
+	defaultAuthority                   = "apiclarity"
+	defaultTelemetryPath               = "/api/telemetry"
+	defaultTraceSamplingCluster        = "trace-sampling-manager"
 )
 
 func main() {}
@@ -94,25 +100,53 @@ func (*vmContext) NewPluginContext(_ uint32) types.PluginContext {
 type pluginContext struct {
 	types.DefaultPluginContext
 	pluginConfig
-	hostsToTrace              map[string]struct{}
-	getDestinationNamespaceFn func(ctx *TraceFilterContext) (string, error)
+	hostsToTrace             map[string]struct{}
+	getDestinationMetadataFn func(ctx *TraceFilterContext) (namespace string, workload string, err error)
 }
 
 type pluginConfig struct {
-	serverAddress        string // The server to which the traces will be sent
+	serverAddress        string // Envoy cluster name to which traces are sent
+	authority            string // :authority header for telemetry and sampling calls
+	telemetryPath        string // :path header for telemetry POST
+	traceSamplingCluster string // Envoy cluster name for trace-sampling-manager
 	traceSamplingEnabled bool
 	serviceMesh          string
+}
+
+type flexibleBool bool
+
+func (f *flexibleBool) UnmarshalJSON(b []byte) error {
+	var v bool
+	if err := json.Unmarshal(b, &v); err == nil {
+		*f = flexibleBool(v)
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "true":
+			*f = true
+		case "false", "":
+			*f = false
+		default:
+			return fmt.Errorf("invalid bool string %q", s)
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid bool value %s", string(b))
 }
 
 func (ctx *pluginContext) NewHttpContext(contextID uint32) types.HttpContext {
 	proxywasm.LogDebugf("Called new http context. contextID: %v", contextID)
 
 	return &TraceFilterContext{
-		contextID:                 contextID,
-		serverAddress:             ctx.serverAddress,
-		hostsToTrace:              ctx.hostsToTrace,
-		traceSamplingEnabled:      ctx.traceSamplingEnabled,
-		getDestinationNamespaceFn: ctx.getDestinationNamespaceFn,
+		contextID:                contextID,
+		serverAddress:            ctx.serverAddress,
+		authority:                ctx.authority,
+		telemetryPath:            ctx.telemetryPath,
+		hostsToTrace:             ctx.hostsToTrace,
+		traceSamplingEnabled:     ctx.traceSamplingEnabled,
+		getDestinationMetadataFn: ctx.getDestinationMetadataFn,
 		Telemetry: Telemetry{
 			Request: &Request{
 				Common: &Common{
@@ -136,15 +170,17 @@ type TraceFilterContext struct {
 	contextID             uint32
 	rootContextID         uint32
 	destinationPort       string
-	// The server to which the traces will be sent
+	// Envoy cluster name and HTTP target for telemetry export
 	serverAddress string
+	authority     string
+	telemetryPath string
 
 	Telemetry
 
-	traceSamplingEnabled      bool
-	hostsToTrace              map[string]struct{}
-	isHostFixed               bool
-	getDestinationNamespaceFn func(ctx *TraceFilterContext) (string, error)
+	traceSamplingEnabled     bool
+	hostsToTrace             map[string]struct{}
+	isHostFixed              bool
+	getDestinationMetadataFn func(ctx *TraceFilterContext) (namespace string, workload string, err error)
 }
 
 func (ctx *pluginContext) OnPluginStart(_ int) types.OnPluginStartStatus {
@@ -159,11 +195,11 @@ func (ctx *pluginContext) OnPluginStart(_ int) types.OnPluginStartStatus {
 	}
 	switch ctx.pluginConfig.serviceMesh {
 	case "istio":
-		ctx.getDestinationNamespaceFn = getIstioDestinationNamespace
+		ctx.getDestinationMetadataFn = getIstioDestinationMetadata
 	case "kuma":
-		ctx.getDestinationNamespaceFn = getKumaDestinationNamespace
+		ctx.getDestinationMetadataFn = getKumaDestinationMetadata
 	default:
-		ctx.getDestinationNamespaceFn = getIstioDestinationNamespace
+		ctx.getDestinationMetadataFn = getIstioDestinationMetadata
 	}
 
 	return types.OnPluginStartStatusOK
@@ -171,7 +207,10 @@ func (ctx *pluginContext) OnPluginStart(_ int) types.OnPluginStartStatus {
 
 func readPluginConfig() pluginConfig {
 	ret := pluginConfig{
-		serverAddress:        "trace_analyzer",
+		serverAddress:        defaultServerAddress,
+		authority:            defaultAuthority,
+		telemetryPath:        defaultTelemetryPath,
+		traceSamplingCluster: defaultTraceSamplingCluster,
 		traceSamplingEnabled: false,
 		serviceMesh:          defaultServiceMesh,
 	}
@@ -181,25 +220,38 @@ func readPluginConfig() pluginConfig {
 		proxywasm.LogWarnf("No plugin configuration. Will use defaults: %v", err)
 		return ret
 	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return ret
+	}
 
-	var parser fastjson.Parser
-
-	parsedData, err := parser.Parse(string(data))
-	if err != nil {
+	var raw struct {
+		ServerAddress        string       `json:"server_address"`
+		Authority            string       `json:"authority"`
+		Path                 string       `json:"path"`
+		TraceSamplingCluster string       `json:"trace_sampling_cluster"`
+		TraceSamplingEnabled flexibleBool `json:"trace_sampling_enabled"`
+		ServiceMesh          string       `json:"service_mesh"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
 		proxywasm.LogWarnf("Failed to parse plugin configuration data. Will use defaults: %v", err)
 		return ret
 	}
 
-	ret.traceSamplingEnabled = string(parsedData.GetStringBytes("trace_sampling_enabled")) == "true"
+	ret.serverAddress = cmp.Or(raw.ServerAddress, defaultServerAddress)
+	ret.authority = cmp.Or(raw.Authority, defaultAuthority)
+	ret.telemetryPath = cmp.Or(raw.Path, defaultTelemetryPath)
+	ret.traceSamplingCluster = cmp.Or(raw.TraceSamplingCluster, defaultTraceSamplingCluster)
+	ret.traceSamplingEnabled = bool(raw.TraceSamplingEnabled)
 	proxywasm.LogDebugf("Trace sampling enabled = %v", ret.traceSamplingEnabled)
 
-	serviceMesh := string(parsedData.GetStringBytes("service_mesh"))
-	switch serviceMesh {
+	switch raw.ServiceMesh {
+	case "":
+		ret.serviceMesh = defaultServiceMesh
 	case "istio", "kuma":
-		ret.serviceMesh = serviceMesh
+		ret.serviceMesh = raw.ServiceMesh
 	default:
-		proxywasm.LogWarnf("Service Mesh '%s' is not supported, defaulting to '%s' for backward compatibility", serviceMesh, defaultServiceMesh)
-		serviceMesh = defaultServiceMesh
+		proxywasm.LogWarnf("Service Mesh '%s' is not supported, defaulting to '%s' for backward compatibility", raw.ServiceMesh, defaultServiceMesh)
+		ret.serviceMesh = defaultServiceMesh
 	}
 
 	proxywasm.LogDebugf("Running on service Mesh = %v", ret.serviceMesh)
@@ -266,18 +318,16 @@ func isValidGetHostsToTraceResponse() (bool, error) {
 // and extract from it the list of hosts to trace
 // swagger can be found in https://github.com/openclarity/trace-sampling-manager/blob/main/api/swagger.yaml
 func getHostsToTrace(responseBody []byte) (map[string]struct{}, error) {
-	var parser fastjson.Parser
-
-	parsedResponseBody, err := parser.Parse(string(responseBody))
-	if err != nil {
+	var parsed struct {
+		Hosts []string `json:"hosts"`
+	}
+	if err := json.Unmarshal(responseBody, &parsed); err != nil {
 		return nil, fmt.Errorf("failed to parse response body: %v", err)
 	}
 
-	hosts := parsedResponseBody.GetArray("hosts")
-
-	hostsToTrace := make(map[string]struct{})
-	for _, host := range hosts {
-		hostsToTrace[string(host.GetStringBytes())] = struct{}{}
+	hostsToTrace := make(map[string]struct{}, len(parsed.Hosts))
+	for _, host := range parsed.Hosts {
+		hostsToTrace[host] = struct{}{}
 	}
 
 	return hostsToTrace, nil
@@ -289,10 +339,10 @@ func (ctx *pluginContext) OnTick() {
 
 func (ctx *pluginContext) callGetHostsToTrace() {
 	hs := [][2]string{
-		{":method", "GET"}, {":authority", "apiclarity"}, {":path", "/api/hostsToTrace"}, {"accept", "*/*"},
+		{":method", "GET"}, {":authority", ctx.authority}, {":path", "/api/hostsToTrace"}, {"accept", "*/*"},
 	}
-	proxywasm.LogDebugf("Retrieving hosts to trace from trace-sampling-manager")
-	if _, err := proxywasm.DispatchHttpCall("trace-sampling-manager", hs, nil, emptyTrailers,
+	proxywasm.LogDebugf("Retrieving hosts to trace from %s", ctx.traceSamplingCluster)
+	if _, err := proxywasm.DispatchHttpCall(ctx.traceSamplingCluster, hs, nil, emptyTrailers,
 		httpCallTimeoutMs, ctx.getHostsToTraceCallBack); err != nil {
 		proxywasm.LogCriticalf("dispatch httpcall failed: %v", err)
 	}
@@ -423,10 +473,10 @@ func (ctx *TraceFilterContext) OnHttpResponseHeaders(numHeaders int, endOfStream
 		return types.ActionContinue
 	}
 	var err error
-	// here we should have the upstream data (namespace)
-	ctx.Telemetry.DestinationNamespace, err = ctx.getDestinationNamespaceFn(ctx)
+	// here we should have the upstream data (namespace and workload)
+	ctx.Telemetry.DestinationNamespace, ctx.Telemetry.DestinationWorkload, err = ctx.getDestinationMetadataFn(ctx)
 	if err != nil {
-		proxywasm.LogInfof("Failed to get destination namespace: %v", err)
+		proxywasm.LogInfof("Failed to get destination metadata: %v", err)
 	}
 	// if we did not fix the host name in OnHttpRequestHeaders,do it now with the namespace info
 	if !ctx.isHostFixed {
@@ -518,16 +568,23 @@ func (ctx *TraceFilterContext) OnHttpStreamDone() {
 		return
 	}
 
+	var reqTMilli, reqDMilli uint64
 	reqTimeNano, err := proxywasm.GetProperty([]string{"request", "time"})
 	if err != nil {
 		proxywasm.LogError("Failed to get request time")
+	} else if len(reqTimeNano) >= 8 {
+		reqTMilli = nativeEndian.Uint64(reqTimeNano) / Millisecond
+	} else {
+		proxywasm.LogWarnf("Unexpected request time length: %d", len(reqTimeNano))
 	}
 	reqDurationNano, err := proxywasm.GetProperty([]string{"request", "duration"})
 	if err != nil {
 		proxywasm.LogError("Failed to get request duration")
+	} else if len(reqDurationNano) >= 8 {
+		reqDMilli = nativeEndian.Uint64(reqDurationNano) / Millisecond
+	} else {
+		proxywasm.LogWarnf("Unexpected request duration length: %d", len(reqDurationNano))
 	}
-	reqTMilli := nativeEndian.Uint64(reqTimeNano) / (Millisecond)
-	reqDMilli := nativeEndian.Uint64(reqDurationNano) / (Millisecond)
 
 	ctx.Telemetry.Request.Common.Time = int64(reqTMilli)
 	ctx.Telemetry.Response.Common.Time = int64(reqTMilli + reqDMilli)
@@ -539,21 +596,19 @@ func (ctx *TraceFilterContext) OnHttpStreamDone() {
 
 	ctx.Telemetry.SourceAddress = string(sourceAddress)
 
-	if err := sendAuthPayload(&ctx.Telemetry, ctx.serverAddress); err != nil {
+	if err := sendAuthPayload(&ctx.Telemetry, ctx.serverAddress, ctx.authority, ctx.telemetryPath); err != nil {
 		proxywasm.LogErrorf("Failed to send payload. %v", err)
 	}
 }
 
 func getPortFromAddress(address string) string {
-	spl := strings.Split(address, ":")
-	if len(spl) != 2 {
+	_, port, ok := strings.Cut(address, ":")
+	if !ok || port == "" || strings.Contains(port, ":") {
 		// TODO currently we assume http, need to support https 443
 		return "80"
 	}
-	return spl[1]
+	return port
 }
-
-const jsonPayload string = `{"requestID":"%v","scheme":"%v","destinationAddress":"%v","destinationNamespace":"%v","sourceAddress":"%v","request":{"method":"%v","path":"%v","host":"%v","common": {"version":"%v","headers":%v,"body":"%v","TruncatedBody":%v,"time":%v}},"response":{"statusCode":"%v","common": {"version":"%v","headers":%v,"body":"%v","TruncatedBody": %v,"time":%v}}}`
 
 const (
 	httpCallTimeoutMs = 15000
@@ -561,25 +616,41 @@ const (
 
 var emptyTrailers = [][2]string{}
 
-func sendAuthPayload(payload *Telemetry, clusterName string) error {
-	encodedBodyRequest := base64.StdEncoding.EncodeToString([]byte(payload.Request.Common.Body))
-	encodedBodyResponse := base64.StdEncoding.EncodeToString([]byte(payload.Response.Common.Body))
+func sendAuthPayload(payload *Telemetry, clusterName, authority, path string) error {
+	reqCommon := *payload.Request.Common
+	reqCommon.Body = base64.StdEncoding.EncodeToString([]byte(payload.Request.Common.Body))
+	reqCopy := *payload.Request
+	reqCopy.Common = &reqCommon
 
-	body := fmt.Sprintf(jsonPayload,
-		payload.RequestID, payload.Scheme,
-		payload.DestinationAddress,
-		payload.DestinationNamespace,
-		payload.SourceAddress,
-		payload.Request.Method, payload.Request.Path, payload.Request.Host, payload.Request.Common.Version, createJsonHeaders(payload.Request.Common.Headers), encodedBodyRequest, payload.Request.Common.TruncatedBody, payload.Request.Common.Time,
-		payload.Response.StatusCode, payload.Response.Common.Version, createJsonHeaders(payload.Response.Common.Headers), encodedBodyResponse, payload.Response.Common.TruncatedBody, payload.Response.Common.Time)
+	respCommon := *payload.Response.Common
+	respCommon.Body = base64.StdEncoding.EncodeToString([]byte(payload.Response.Common.Body))
+	respCopy := *payload.Response
+	respCopy.Common = &respCommon
 
-	asHeader := [][2]string{{":method", "POST"}, {":authority", "apiclarity"}, {":path", "/api/telemetry"}, {"accept", "*/*"}, {"Content-Type", "application/json"}, {"x-request-id", payload.RequestID}}
-	if _, err := proxywasm.DispatchHttpCall(clusterName, asHeader, []byte(body), emptyTrailers,
+	out := *payload
+	out.Request = &reqCopy
+	out.Response = &respCopy
+
+	body, err := json.Marshal(&out)
+	if err != nil {
+		proxywasm.LogErrorf("Failed to marshal telemetry payload. %v", err)
+		return err
+	}
+
+	asHeader := [][2]string{
+		{":method", "POST"},
+		{":authority", authority},
+		{":path", path},
+		{"accept", "*/*"},
+		{"Content-Type", "application/json"},
+		{"x-request-id", payload.RequestID},
+	}
+	if _, err := proxywasm.DispatchHttpCall(clusterName, asHeader, body, emptyTrailers,
 		httpCallTimeoutMs, httpCallResponseCallback); err != nil {
 		proxywasm.LogErrorf("Dispatch httpcall failed. %v", err)
 		return err
 	}
-	proxywasm.LogInfof("Telemetry dispatched: %+v", body)
+	proxywasm.LogInfof("Telemetry dispatched: %s", body)
 	return nil
 }
 
@@ -597,24 +668,6 @@ func removeEnvoyPseudoHeaders(headers [][2]string) []*Header {
 	return ret
 }
 
-func createJsonHeaders(headers []*Header) string {
-	ret := "["
-
-	headersLen := len(headers)
-
-	for i, header := range headers {
-		h0 := strings.ReplaceAll(header.Key, "\"", "\\\"")
-		h1 := strings.ReplaceAll(header.Value, "\"", "\\\"")
-		if i != headersLen-1 {
-			ret += fmt.Sprintf("{\"key\": \"%v\",\"value\": \"%v\"},", h0, h1)
-		} else {
-			ret += fmt.Sprintf("{\"key\": \"%v\",\"value\": \"%v\"}", h0, h1)
-		}
-	}
-	ret += "]"
-	return ret
-}
-
 func (ctx *TraceFilterContext) shouldShortCircuitOnBody(bodySize int, truncatedBody bool) bool {
 	if ctx.skipStream {
 		return true
@@ -629,25 +682,29 @@ func (ctx *TraceFilterContext) shouldShortCircuitOnBody(bodySize int, truncatedB
 	return false
 }
 
-func getIstioDestinationNamespace(ctx *TraceFilterContext) (string, error) {
+func getIstioDestinationMetadata(ctx *TraceFilterContext) (string, string, error) {
 	// catalogue;sock-shop;catalogue;latest;Kubernetes or catalogue;sock-shop;catalogue;latest
 	dstWorkload, err := proxywasm.GetProperty([]string{"upstream_host_metadata", "filter_metadata", "istio", "workload"})
 	if err != nil {
-		return "", fmt.Errorf("failed to get upstream_host_metadata: %v", err)
+		return "", "", fmt.Errorf("failed to get upstream_host_metadata: %v", err)
 	}
 	s := strings.Split(string(dstWorkload), ";")
 	if len(s) == 5 || len(s) == 4 {
-		return s[1], nil
+		return s[1], s[0], nil
 	}
-	return "", fmt.Errorf("destination namespace was not found")
+	return "", "", fmt.Errorf("destination namespace was not found")
 }
 
-func getKumaDestinationNamespace(ctx *TraceFilterContext) (string, error) {
+func getKumaDestinationMetadata(ctx *TraceFilterContext) (string, string, error) {
 	dstNamespace, err := proxywasm.GetProperty([]string{"upstream_host_metadata", "filter_metadata", "envoy.lb", "k8s.kuma.io/namespace"})
 	if err != nil {
-		return "", fmt.Errorf("failed to get upstream_host_metadata: %v", err)
+		return "", "", fmt.Errorf("failed to get upstream_host_metadata: %v", err)
 	}
-	return string(dstNamespace), nil
+	var workload string
+	if dstService, svcErr := proxywasm.GetProperty([]string{"upstream_host_metadata", "filter_metadata", "envoy.lb", "kuma.io/service"}); svcErr == nil {
+		workload = string(dstService)
+	}
+	return string(dstNamespace), workload, nil
 }
 
 func (ctx *TraceFilterContext) shouldTrace() bool {
